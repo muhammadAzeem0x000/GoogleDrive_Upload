@@ -3,7 +3,7 @@
 import { useState, useRef } from "react";
 
 export default function Home() {
-  const [file, setFile] = useState(null);
+  const [files, setFiles] = useState([]);
   const [pin, setPin] = useState("");
   const [showPin, setShowPin] = useState(false);
   const [status, setStatus] = useState("idle"); // idle | authenticating | uploading | success | error
@@ -13,6 +13,7 @@ export default function Home() {
   const [eta, setEta] = useState("");
   const [uploadedBytes, setUploadedBytes] = useState(0);
   const [totalBytes, setTotalBytes] = useState(0);
+  const [currentFileIndex, setCurrentFileIndex] = useState(0);
   
   const fileInputRef = useRef(null);
   const xhrRef = useRef(null);
@@ -35,18 +36,18 @@ export default function Home() {
   const handleDrop = (e) => {
     e.preventDefault();
     if (status === "uploading" || status === "authenticating") return;
-    const droppedFile = e.dataTransfer.files[0];
-    if (droppedFile) {
-      setFile(droppedFile);
+    const droppedFiles = Array.from(e.dataTransfer.files);
+    if (droppedFiles.length > 0) {
+      setFiles((prev) => [...prev, ...droppedFiles]);
       // Reset error state
       if (status === "error") setStatus("idle");
     }
   };
 
   const handleFileChange = (e) => {
-    const selectedFile = e.target.files[0];
-    if (selectedFile) {
-      setFile(selectedFile);
+    const selectedFiles = Array.from(e.target.files);
+    if (selectedFiles.length > 0) {
+      setFiles((prev) => [...prev, ...selectedFiles]);
       // Reset error state
       if (status === "error") setStatus("idle");
     }
@@ -67,8 +68,8 @@ export default function Home() {
 
   const handleUploadSubmit = async (e) => {
     e.preventDefault();
-    if (!file) {
-      setErrorMessage("Please select a file to upload.");
+    if (files.length === 0) {
+      setErrorMessage("Please select files to upload.");
       setStatus("error");
       return;
     }
@@ -83,112 +84,131 @@ export default function Home() {
       setProgress(0);
       setErrorMessage("");
 
-      // 1. Get Resumable Upload Session URL from our backend API
-      const metaResponse = await fetch("/api/upload", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          name: file.name,
-          mimeType: file.type || "application/octet-stream",
-          size: file.size,
-          pin: pin,
-        }),
-      });
-
-      if (!metaResponse.ok) {
-        const errData = await metaResponse.json();
-        throw new Error(errData.error || "Authentication failed");
-      }
-
-      const { uploadUrl } = await metaResponse.json();
-      if (!uploadUrl) {
-        throw new Error("Failed to retrieve upload session URL");
-      }
-
-      // 2. Start the direct client-side PUT request to Google's server
-      setStatus("uploading");
-      
-      const xhr = new XMLHttpRequest();
-      xhrRef.current = xhr;
-      
-      xhr.open("PUT", uploadUrl, true);
-      
-      // Set the Content-Range header indicating the range of the upload
-      // Google requires this header for resumable uploads
-      xhr.setRequestHeader("Content-Range", `bytes 0-${file.size - 1}/${file.size}`);
-      
+      const totalSize = files.reduce((acc, f) => acc + f.size, 0);
+      let totalUploadedBeforeCurrent = 0;
       const startTime = Date.now();
 
-      // Track progress
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const percent = Math.round((event.loaded / event.total) * 100);
-          setProgress(percent);
-          setUploadedBytes(event.loaded);
-          setTotalBytes(event.total);
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        setCurrentFileIndex(i);
+        setStatus(i === 0 ? "authenticating" : "uploading");
 
-          // Calculate upload speed & ETA
-          const elapsed = (Date.now() - startTime) / 1000; // in seconds
-          if (elapsed > 0) {
-            const speedBytesPerSec = event.loaded / elapsed;
-            
-            // Format speed
-            let speedText = "";
-            if (speedBytesPerSec > 1024 * 1024) {
-              speedText = (speedBytesPerSec / (1024 * 1024)).toFixed(1) + " MB/s";
-            } else if (speedBytesPerSec > 1024) {
-              speedText = (speedBytesPerSec / 1024).toFixed(0) + " KB/s";
-            } else {
-              speedText = speedBytesPerSec.toFixed(0) + " B/s";
-            }
-            setSpeed(speedText);
+        // 1. Get Resumable Upload Session URL from our backend API
+        const metaResponse = await fetch("/api/upload", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: file.name,
+            mimeType: file.type || "application/octet-stream",
+            size: file.size,
+            pin: pin,
+          }),
+        });
 
-            // Format ETA
-            const remainingBytes = event.total - event.loaded;
-            const etaSeconds = speedBytesPerSec > 0 ? remainingBytes / speedBytesPerSec : 0;
-            if (etaSeconds > 60) {
-              const mins = Math.floor(etaSeconds / 60);
-              const secs = Math.round(etaSeconds % 60);
-              setEta(`${mins}m ${secs}s remaining`);
-            } else {
-              setEta(`${Math.round(etaSeconds)}s remaining`);
-            }
-          }
+        if (!metaResponse.ok) {
+          const errData = await metaResponse.json();
+          throw new Error(errData.error || `Authentication failed for ${file.name}`);
         }
-      };
 
-      // Handle complete/load
-      xhr.onload = () => {
-        if (xhr.status === 200 || xhr.status === 201) {
-          setStatus("success");
-          setProgress(100);
-        } else {
-          console.error("Google Upload Status Error Code:", xhr.status, xhr.statusText);
-          setErrorMessage(`Google server error (${xhr.status}): ${xhr.statusText || "Upload failed"}`);
-          setStatus("error");
+        const { uploadUrl } = await metaResponse.json();
+        if (!uploadUrl) {
+          throw new Error(`Failed to retrieve upload session URL for ${file.name}`);
         }
-      };
 
-      // Handle connection error
-      xhr.onerror = () => {
-        setErrorMessage("Network error: Direct connection to Google servers failed.");
-        setStatus("error");
-      };
+        // 2. Start the direct client-side PUT request to Google's server
+        setStatus("uploading");
+        
+        await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhrRef.current = xhr;
+          
+          xhr.open("PUT", uploadUrl, true);
+          
+          // Set the Content-Range header indicating the range of the upload
+          // Google requires this header for resumable uploads
+          xhr.setRequestHeader("Content-Range", `bytes 0-${file.size - 1}/${file.size}`);
+          
+          // Track progress
+          xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable) {
+              const currentTotalLoaded = totalUploadedBeforeCurrent + event.loaded;
+              const percent = Math.round((currentTotalLoaded / totalSize) * 100);
+              setProgress(percent);
+              setUploadedBytes(currentTotalLoaded);
+              setTotalBytes(totalSize);
 
-      // Send the raw file binary directly to Google
-      xhr.send(file);
+              // Calculate upload speed & ETA
+              const elapsed = (Date.now() - startTime) / 1000; // in seconds
+              if (elapsed > 0) {
+                const speedBytesPerSec = currentTotalLoaded / elapsed;
+                
+                // Format speed
+                let speedText = "";
+                if (speedBytesPerSec > 1024 * 1024) {
+                  speedText = (speedBytesPerSec / (1024 * 1024)).toFixed(1) + " MB/s";
+                } else if (speedBytesPerSec > 1024) {
+                  speedText = (speedBytesPerSec / 1024).toFixed(0) + " KB/s";
+                } else {
+                  speedText = speedBytesPerSec.toFixed(0) + " B/s";
+                }
+                setSpeed(speedText);
+
+                // Format ETA
+                const remainingBytes = totalSize - currentTotalLoaded;
+                const etaSeconds = speedBytesPerSec > 0 ? remainingBytes / speedBytesPerSec : 0;
+                if (etaSeconds > 60) {
+                  const mins = Math.floor(etaSeconds / 60);
+                  const secs = Math.round(etaSeconds % 60);
+                  setEta(`${mins}m ${secs}s remaining`);
+                } else {
+                  setEta(`${Math.round(etaSeconds)}s remaining`);
+                }
+              }
+            }
+          };
+
+          // Handle complete/load
+          xhr.onload = () => {
+            if (xhr.status === 200 || xhr.status === 201) {
+              totalUploadedBeforeCurrent += file.size;
+              resolve();
+            } else {
+              console.error("Google Upload Status Error Code:", xhr.status, xhr.statusText);
+              reject(new Error(`Google server error (${xhr.status}): ${xhr.statusText || "Upload failed"}`));
+            }
+          };
+
+          // Handle connection error
+          xhr.onerror = () => {
+            reject(new Error("Network error: Direct connection to Google servers failed."));
+          };
+          
+          xhr.onabort = () => {
+            reject(new Error("Upload cancelled"));
+          };
+
+          // Send the raw file binary directly to Google
+          xhr.send(file);
+        });
+      }
+
+      setStatus("success");
+      setProgress(100);
 
     } catch (err) {
       console.error("Upload process exception:", err);
-      setErrorMessage(err.message || "An unexpected error occurred.");
-      setStatus("error");
+      if (err.message !== "Upload cancelled") {
+        setErrorMessage(err.message || "An unexpected error occurred.");
+        setStatus("error");
+      }
     }
   };
 
   const handleReset = () => {
-    setFile(null);
+    setFiles([]);
+    setCurrentFileIndex(0);
     setProgress(0);
     setStatus("idle");
     setErrorMessage("");
@@ -230,7 +250,7 @@ export default function Home() {
             </div>
             <h2 className="text-xl font-bold text-white mb-2">Upload Completed!</h2>
             <p className="text-slate-400 text-sm max-w-xs mx-auto mb-6">
-              Your file <span className="font-semibold text-emerald-400 break-all">{file?.name}</span> has been uploaded directly to Google Drive.
+              Your {files.length === 1 ? "file" : `${files.length} files`} have been uploaded directly to Google Drive.
             </p>
             <button
               onClick={handleReset}
@@ -251,8 +271,10 @@ export default function Home() {
                 </svg>
               </div>
               <div className="flex-1 min-w-0">
-                <p className="text-sm font-semibold text-white truncate">{file?.name}</p>
-                <p className="text-xs text-slate-400 mt-0.5">{formatBytes(file?.size)}</p>
+                <p className="text-sm font-semibold text-white truncate">{files[currentFileIndex]?.name}</p>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  File {currentFileIndex + 1} of {files.length} ({formatBytes(files[currentFileIndex]?.size)})
+                </p>
               </div>
             </div>
 
@@ -330,19 +352,20 @@ export default function Home() {
               onDrop={handleDrop}
               onClick={triggerFileSelect}
               className={`relative border-2 border-dashed rounded-3xl p-6 text-center cursor-pointer transition-all duration-200 ${
-                file
+                files.length > 0
                   ? "border-blue-500/50 bg-blue-950/10 shadow-inner"
                   : "border-slate-800 hover:border-slate-700 bg-slate-900/30 hover:bg-slate-900/50"
               }`}
             >
               <input
                 type="file"
+                multiple
                 ref={fileInputRef}
                 onChange={handleFileChange}
                 className="hidden"
               />
 
-              {!file ? (
+              {!files.length ? (
                 <div className="space-y-3">
                   <div className="inline-flex p-3 bg-slate-800/50 text-slate-400 rounded-2xl border border-slate-700/20">
                     <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -350,33 +373,56 @@ export default function Home() {
                     </svg>
                   </div>
                   <div>
-                    <p className="text-sm font-semibold text-white">Tap to upload file</p>
+                    <p className="text-sm font-semibold text-white">Tap to upload files</p>
                     <p className="text-xs text-slate-500 mt-1">Or drag & drop files here</p>
                   </div>
                 </div>
               ) : (
                 <div className="space-y-4">
-                  <div className="inline-flex p-3 bg-blue-500/10 text-blue-400 rounded-2xl">
-                    <svg className="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                    </svg>
+                  <div className="max-h-48 overflow-y-auto space-y-2 pr-1 custom-scrollbar">
+                    {files.map((f, idx) => (
+                      <div key={idx} className="flex items-center justify-between p-3 bg-slate-800/40 border border-slate-700/50 rounded-xl">
+                        <div className="flex items-center space-x-3 min-w-0">
+                          <div className="p-1.5 bg-blue-500/10 text-blue-400 rounded-lg flex-shrink-0">
+                            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                            </svg>
+                          </div>
+                          <div className="text-left min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">{f.name}</p>
+                            <p className="text-xs text-slate-400">{formatBytes(f.size)}</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setFiles(files.filter((_, i) => i !== idx));
+                          }}
+                          className="p-2 text-slate-500 hover:text-red-400 transition-colors flex-shrink-0"
+                        >
+                          <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                          </svg>
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                  <div className="space-y-1">
-                    <p className="text-sm font-semibold text-white break-all max-w-[280px] mx-auto">
-                      {file.name}
+                  <div className="flex justify-between items-center pt-2">
+                    <p className="text-xs font-medium text-slate-400">
+                      {files.length} file{files.length !== 1 && 's'} selected
                     </p>
-                    <p className="text-xs text-slate-400">{formatBytes(file.size)}</p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleReset();
+                      }}
+                      className="text-xs font-semibold text-red-400 hover:text-red-300 transition-colors"
+                    >
+                      Clear all
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleReset();
-                    }}
-                    className="inline-flex text-xs font-semibold text-red-400 hover:text-red-300 transition-colors"
-                  >
-                    Remove file
-                  </button>
                 </div>
               )}
             </div>
@@ -418,7 +464,7 @@ export default function Home() {
             <button
               type="submit"
               className="w-full inline-flex justify-center items-center px-6 py-3 border.border-transparent bg-blue-600 hover:bg-blue-500 active:scale-[0.98] text-white font-semibold rounded-xl transition-all duration-200 shadow-lg shadow-blue-500/20 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              disabled={!file || !pin}
+              disabled={files.length === 0 || !pin}
             >
               Upload directly to Drive
             </button>
