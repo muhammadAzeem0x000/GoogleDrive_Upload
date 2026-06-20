@@ -471,6 +471,12 @@ export default function Home() {
           </form>
         )}
       </div>
+
+      {/* Footer Links */}
+      <div className="absolute bottom-6 w-full text-center text-xs text-slate-500 space-x-6 z-10 font-medium">
+        <a href="/privacy" className="hover:text-slate-300 transition-colors">Privacy Policy</a>
+        <a href="/terms" className="hover:text-slate-300 transition-colors">Terms of Service</a>
+      </div>
     </div>
   );
 }
